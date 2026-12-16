@@ -16,6 +16,10 @@ DB_PATH = PROJECT_ROOT / 'data' / 'hmda.db'
 # Initialize the Claude client
 client = Anthropic()
 
+# Claude model used to write the SQL. Retired models return a 404, so update
+# this when Anthropic deprecates one.
+MODEL = 'claude-sonnet-5-5'
+
 # Write prompt context for schema
 SCHEMA_DESCRIPTION = """
 DuckDB database (hmdb.db) Access with tables: hmda_ny, ny_counties
@@ -84,8 +88,11 @@ When showing county results, prefer county_name over county_code in output.
 QUERY_TOOL = {
     "name": "submit_query",
     "description": "Submit a DuckDB SQL query that answers the user's question.",
+    # strict: the API guarantees the tool input matches this schema exactly.
+    "strict": True,
     "input_schema": {
         "type": "object",
+        "additionalProperties": False,
         "properties": {
             "sql": {
                 "type": "string",
@@ -138,6 +145,7 @@ QUERY_TOOL = {
                         "description": "Optional short chart title."
                     }
                 },
+                "additionalProperties": False,
                 "required": ["type"]
             }
         },
@@ -211,16 +219,37 @@ def ask(question: str, max_retries: int = 1) -> dict:
     explanation = None
 
     for attempt in range(max_retries + 1):
-        response = client.messages.create(
-            model='claude-sonnet-4-5',
-            max_tokens=1024,
+        response = client.beta.messages.create(
+            model=MODEL,
+            # Room for the model's thinking plus the tool call.
+            max_tokens=16000,
             tools=[QUERY_TOOL],
-            tool_choice={"type": "tool", "name": "submit_query"},
+            # Current models don't allow forcing a specific tool, so the prompt
+            # asks for submit_query and we check below that it was called.
+            tool_choice={"type": "auto"},
+            # If a safety check declines the request, the API retries it on a
+            # suitable fallback model within the same call.
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
             messages=[{'role': 'user', 'content': prompt}],
         )
 
-        # tool_choice forces submit_query, so the tool_use block must exist
-        tool_use = next(b for b in response.content if b.type == "tool_use")
+        tool_use = next((b for b in response.content if b.type == "tool_use"), None)
+        if response.stop_reason in ("refusal", "max_tokens") or tool_use is None:
+            error = (
+                f"Model did not return a query (stop_reason: {response.stop_reason})."
+            )
+            if attempt < max_retries:
+                continue
+            return {
+                'question': question,
+                'sql': sql,
+                'explanation': explanation,
+                'chart': None,
+                'results': None,
+                'error': error,
+            }
+
         sql = clean_sql(tool_use.input["sql"])
         explanation = tool_use.input.get("explanation")  # None when omitted
         chart = tool_use.input.get("chart")  # None when omitted
